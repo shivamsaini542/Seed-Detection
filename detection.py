@@ -32,10 +32,10 @@ class ImprovedSeedDetector:
             "Parthenium hysterophorus"
         ]
         
-        # Detection thresholds
-        self.NO_DETECTION_THRESHOLD = 0.15   # < 15% (lowered to better handle no-detection)
-        self.LOW_THRESHOLD = 0.20            # 15-50%
-        self.MID_THRESHOLD = 0.50            # 50-80%
+        # Detection thresholds - more strict for better no-seed detection
+        self.NO_DETECTION_THRESHOLD = 0.25   # Increased from 0.15 (25% confidence needed)
+        self.LOW_THRESHOLD = 0.35            # 25-50%
+        self.MID_THRESHOLD = 0.65            # 50-80%
         # > 80% = HIGH
         
         self.STABLE_FRAMES = 5  # Need 5 consistent frames for detection
@@ -69,8 +69,8 @@ class ImprovedSeedDetector:
         
         print(f"Loaded {len(self.class_names)} seed classes")
         print("\nDetection Levels:")
-        print("  NO DETECTION: < 15%")
-        print("  LOW DETECTION: 15-50%")
+        print("  NO DETECTION: < 25%")
+        print("  LOW DETECTION: 25-50%")
         print("  MID DETECTION: 50-80%")
         print("  HIGH DETECTION: > 80%")
     
@@ -78,9 +78,9 @@ class ImprovedSeedDetector:
         """Get detection level based on confidence percentages"""
         confidence_percent = confidence * 100
         
-        if confidence_percent < 15:
+        if confidence_percent < 25:
             return "NO DETECTION", (128, 128, 128), 1  # Gray
-        elif 15 <= confidence_percent < 50:
+        elif 25 <= confidence_percent < 50:
             return "LOW DETECTION", (0, 0, 255), 2     # Red
         elif 50 <= confidence_percent < 80:
             return "MID DETECTION", (0, 165, 255), 3   # Orange
@@ -130,15 +130,19 @@ class ImprovedSeedDetector:
         """ROI-based ensemble prediction with strong no-detection handling"""
 
         # ---- HARD NO-DETECTION GATES ----
-        MIN_SEED_AREA = 800
+        MIN_SEED_AREA = 1200  # Increased from 800
         if not contours or max(cv2.contourArea(c) for c in contours) < MIN_SEED_AREA:
             return self.no_detection_result()
 
         frame_area = frame.shape[0] * frame.shape[1]
         total_area = sum(cv2.contourArea(c) for c in contours)
 
-        # Reject tiny background noise (iron net holes)
-        if total_area < frame_area * 0.003:
+        # Reject tiny background noise (iron net holes) - stricter threshold
+        if total_area < frame_area * 0.005:  # Increased from 0.003
+            return self.no_detection_result()
+
+        # Require minimum number of seed-like regions
+        if len(contours) < 2:  # Need at least 2 potential seed regions
             return self.no_detection_result()
 
         # Extract ROI
@@ -160,9 +164,17 @@ class ImprovedSeedDetector:
         top_confidence = float(np.max(predictions))
         top_class_idx = int(np.argmax(predictions))
 
-        # Final confidence gate
+        # Final confidence gate - more strict
         if top_confidence < self.NO_DETECTION_THRESHOLD:
             return self.no_detection_result()
+
+        # Additional validation: check if top prediction is significantly better than others
+        sorted_predictions = np.sort(predictions)[::-1]
+        if len(sorted_predictions) >= 2:
+            confidence_gap = sorted_predictions[0] - sorted_predictions[1]
+            # Require significant confidence gap (at least 20% difference)
+            if confidence_gap < 0.2:
+                return self.no_detection_result()
 
         return {
             'class': self.class_names[top_class_idx],
@@ -177,35 +189,65 @@ class ImprovedSeedDetector:
         # Convert to HSV for better color detection
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
         
-        # Create mask for seed-like colors (browns, greens, blacks)
-        lower1 = np.array([0, 30, 30])
-        upper1 = np.array([30, 255, 255])
-        mask1 = cv2.inRange(hsv, lower1, upper1)
+        # Create mask for seed-like colors (much more restrictive)
+        # Dark brown to black seeds
+        lower1 = np.array([0, 50, 20])      # Very dark browns/blacks
+        upper1 = np.array([20, 150, 80])     # Dark brown range
         
-        lower2 = np.array([35, 30, 30])
-        upper2 = np.array([85, 255, 255])
+        # Medium brown seeds
+        lower2 = np.array([8, 60, 30])       # Medium browns
+        upper2 = np.array([25, 180, 120])    # Brown range
+        
+        # Green seeds (more restrictive)
+        lower3 = np.array([40, 40, 30])       # Dark greens
+        upper3 = np.array([75, 120, 80])     # Medium greens only
+        
+        mask1 = cv2.inRange(hsv, lower1, upper1)
         mask2 = cv2.inRange(hsv, lower2, upper2)
+        mask3 = cv2.inRange(hsv, lower3, upper3)
         
         mask = cv2.bitwise_or(mask1, mask2)
+        mask = cv2.bitwise_or(mask, mask3)
         
-        # Clean up mask
-        kernel = np.ones((5, 5), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        # Clean up mask more aggressively
+        kernel_small = np.ones((3, 3), np.uint8)
+        kernel_medium = np.ones((5, 5), np.uint8)
+        
+        # Remove small noise first
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_small)
+        # Then close larger gaps
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_medium)
+        # Final cleanup
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_small)
         
         # Find contours
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         frame_area = frame.shape[0] * frame.shape[1]
-        min_area = frame_area * 0.0005
-        max_area = frame_area * 0.05
-
-        # Filter contours by size
+        
+        # Much stricter size filtering for office environment
+        min_area = frame_area * 0.002    # Increased from 0.001
+        max_area = frame_area * 0.015     # Decreased from 0.02
+        
+        # Additional shape filtering for seed-like objects
         valid_contours = []
         for contour in contours:
             area = cv2.contourArea(contour)
-            if min_area < area < max_area:  # Seed-sized objects
-                valid_contours.append(contour)
+            if min_area < area < max_area:
+                # Check aspect ratio (seeds are typically somewhat rounded)
+                x, y, w, h = cv2.boundingRect(contour)
+                aspect_ratio = float(w) / h
+                
+                # Seeds typically have aspect ratios between 0.5 and 2.0
+                if 0.5 <= aspect_ratio <= 2.0:
+                    # Check solidity (seeds are typically solid objects)
+                    hull = cv2.convexHull(contour)
+                    hull_area = cv2.contourArea(hull)
+                    solidity = float(area) / hull_area if hull_area > 0 else 0
+                    
+                    # Seeds typically have high solidity (> 0.7)
+                    if solidity > 0.7:
+                        valid_contours.append(contour)
         
         return valid_contours
     
@@ -360,7 +402,7 @@ class ImprovedSeedDetector:
         # Draw threshold markers and labels
         marker_y = bar_y + bar_height + 5
         thresholds = [
-            (20, "LOW", (0, 0, 255)),
+            (25, "LOW", (0, 0, 255)),
             (50, "MID", (0, 165, 255)),
             (80, "HIGH", (0, 255, 0))
         ]
@@ -505,8 +547,8 @@ class ImprovedSeedDetector:
         print("Place seed in view for detection")
         print("System will auto-save when detection is stable")
         print("\nDetection Levels:")
-        print("  NO DETECTION: < 20% (Gray)")
-        print("  LOW DETECTION: 20-50% (Red)")
+        print("  NO DETECTION: < 25% (Gray)")
+        print("  LOW DETECTION: 25-50% (Red)")
         print("  MID DETECTION: 50-80% (Orange)")
         print("  HIGH DETECTION: > 80% (Green)")
         print("\nControls:")
@@ -518,13 +560,35 @@ class ImprovedSeedDetector:
         frame_count = 0
         
         try:
+            consecutive_errors = 0
+            max_consecutive_errors = 10
+            
             while True:
                 ret, raw_frame = camera_handler.read_frame()
+                
                 if not ret or raw_frame is None:
-                    print("Warning: Could not read frame from camera")
+                    consecutive_errors += 1
+                    print(f"Warning: Could not read frame from camera (Error {consecutive_errors}/{max_consecutive_errors})")
+                    
+                    if consecutive_errors >= max_consecutive_errors:
+                        print("Too many consecutive camera errors. Attempting camera reinitialization...")
+                        try:
+                            camera_handler.release()
+                            time.sleep(1)
+                            if not camera_handler.initialize_camera(preferred_camera=1):
+                                print("Failed to reinitialize camera. Exiting...")
+                                break
+                            consecutive_errors = 0
+                        except Exception as e:
+                            print(f"Camera reinitialization failed: {e}")
+                            break
+                    
                     time.sleep(0.1)
                     continue
 
+                # Reset error counter on successful frame read
+                consecutive_errors = 0
+                
                 frame = raw_frame.copy()  # display frame
                 
                 frame_count += 1
