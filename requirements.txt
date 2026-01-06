@@ -1,7 +1,7 @@
-# Core Dependencies
-numpy>=1.19.5
-tensorflow>=2.6.0
-opencv-python>=4.5.3
+# Core Dependencies - ARM64/Raspberry Pi Compatible
+numpy>=1.21.0
+tensorflow>=2.8.0
+opencv-python>=4.5.5
 
 # Web Framework
 flask>=2.0.1
@@ -39,3 +39,7 @@ flake8>=4.0.1
 
 # Optional
 python-dotenv>=0.19.0
+
+# Raspberry Pi Specific
+picamera>=0.6
+gpiozero>=1.6.0

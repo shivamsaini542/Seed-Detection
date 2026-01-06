@@ -4,6 +4,7 @@ import tensorflow as tf
 import time
 import os
 from datetime import datetime
+from camera_handler import CameraHandler
 
 class ImprovedSeedDetector:
     def __init__(self):
@@ -116,8 +117,6 @@ class ImprovedSeedDetector:
         roi = frame[y:y+h, x:x+w]
         return roi
 
-
-
     def no_detection_result(self):
         return {
             'class': 'No Detection',
@@ -173,7 +172,6 @@ class ImprovedSeedDetector:
             'confidence_percent': top_confidence * 100
         }
 
-    
     def detect_seeds_in_frame(self, frame):
         """Detect potential seed regions using image processing"""
         # Convert to HSV for better color detection
@@ -202,7 +200,6 @@ class ImprovedSeedDetector:
         min_area = frame_area * 0.0005
         max_area = frame_area * 0.05
 
-        
         # Filter contours by size
         valid_contours = []
         for contour in contours:
@@ -214,126 +211,65 @@ class ImprovedSeedDetector:
     
     def check_stable_detection(self, prediction):
         """Check if detection is stable across multiple frames"""
-        if prediction['class'] == 'No Detection':
+        if prediction['confidence'] < self.NO_DETECTION_THRESHOLD:
+            # Reset for no detection
             self.stable_detection_count = 0
             self.current_stable_class = None
             self.current_stable_level = None
             return False
-            
+        
         current_class = prediction['class']
         current_confidence = prediction['confidence']
-        level_text, _, _ = self.get_detection_level(current_confidence)
+        current_level, _, _ = self.get_detection_level(current_confidence)
         
-        # Only consider detections above NO DETECTION threshold
-        if current_confidence < self.NO_DETECTION_THRESHOLD:
-            self.stable_detection_count = 0
-            self.current_stable_class = None
-            self.current_stable_level = None
-            return False
-        
-        # Check if same class and level as previous
-        if current_class == self.current_stable_class and level_text == self.current_stable_level:
+        # Check if same class and level as current stable detection
+        if (self.current_stable_class == current_class and 
+            self.current_stable_level == current_level):
             self.stable_detection_count += 1
         else:
+            # New detection, reset counter
             self.stable_detection_count = 1
             self.current_stable_class = current_class
-            self.current_stable_level = level_text
+            self.current_stable_level = current_level
         
-        # Stable detection achieved
+        # Check if we have enough stable frames
         if self.stable_detection_count >= self.STABLE_FRAMES:
             return True
         
         return False
     
     def save_detection(self, frame, prediction, contours, level_text):
-        """Save detected seed with information"""
-        seed_class = prediction['class']
-        confidence = prediction['confidence_percent']
-        
-        # Don't save duplicate detections immediately
-        if seed_class == self.last_saved_class and level_text == self.last_saved_level:
-            return None
-        
+        """Save detection with timestamp and metadata"""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         
-        # Create filename with detection level
-        safe_name = seed_class.replace(" ", "_")
-        level_safe = level_text.replace(" ", "_")
-        filename = f"{safe_name}_{level_safe}_{confidence:.1f}%_{timestamp}.jpg"
+        # Create filename with class, level, and timestamp
+        safe_class = prediction['class'].replace(' ', '_').replace('.', '')
+        filename = f"{safe_class}_{level_text}_{timestamp}.jpg"
         filepath = os.path.join(self.output_dir, filename)
         
-        # Draw detection info on saved image
-        save_frame = frame.copy()
+        # Save the frame
+        cv2.imwrite(filepath, frame)
         
-        # Get level color
-        _, level_color, _ = self.get_detection_level(prediction['confidence'])
-        
-        # Draw all contours
-        if contours:
-            cv2.drawContours(save_frame, contours, -1, level_color, 2)
-            
-            # Draw bounding box around largest contour
-            largest_contour = max(contours, key=cv2.contourArea)
-            x, y, w, h = cv2.boundingRect(largest_contour)
-            cv2.rectangle(save_frame, (x, y), (x+w, y+h), level_color, 4)
-        
-        # Add detection level banner
-        banner_height = 100
-        overlay = save_frame.copy()
-        cv2.rectangle(overlay, (0, 0), (save_frame.shape[1], banner_height), (0, 0, 0), -1)
-        cv2.addWeighted(overlay, 0.7, save_frame, 0.3, 0, save_frame)
-        
-        # Add text overlay
-        cv2.putText(save_frame, level_text, (20, 35), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 1.0, level_color, 3)
-        cv2.putText(save_frame, f"{seed_class}", (20, 65), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        cv2.putText(save_frame, f"Confidence: {confidence:.1f}%", (20, 90), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
-        
-        # Save image
-        cv2.imwrite(filepath, save_frame)
-        
-        self.last_saved_class = seed_class
-        self.last_saved_level = level_text
+        # Update saved counts
         self.saved_counts[level_text] += 1
         
-        # Also save detection info to text file
-        info_file = os.path.join(self.output_dir, "detection_log.txt")
-        with open(info_file, 'a') as f:
-            f.write(f"{timestamp} | {level_text} | {seed_class} | Confidence: {confidence:.2f}% | File: {filename}\n")
+        # Update last saved info
+        self.last_saved_class = prediction['class']
+        self.last_saved_level = level_text
         
         return filename
     
     def draw_detection_overlay(self, frame, prediction, contours, is_stable):
-        """Draw comprehensive detection information"""
+        """Draw detection overlay on frame"""
         height, width = frame.shape[:2]
         
-        # Create overlay
-        overlay = frame.copy()
-        
         # Handle no detection case
-        if prediction['class'] == 'No Detection':
-            # Draw semi-transparent black background for the entire frame
-            cv2.rectangle(overlay, (0, 0), (width, height), (0, 0, 0), -1)
-            cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
-            
-            # Draw large "NO DETECTION" text in the center
-            text = "NO DETECTION"
-            text_size = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 2, 4)[0]
-            text_x = (width - text_size[0]) // 2
-            text_y = (height + text_size[1]) // 2
-            
-            # Draw text with shadow for better visibility
-            cv2.putText(frame, text, (text_x+2, text_y+2), 
-                       cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 0), 4, cv2.LINE_AA)
-            cv2.putText(frame, text, (text_x, text_y), 
-                       cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 255), 4, cv2.LINE_AA)
-            
+        if prediction['confidence'] < self.NO_DETECTION_THRESHOLD:
             # Add instructions
             help_text = "Show a seed to detect or press 'Q' to quit"
             help_size = cv2.getTextSize(help_text, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 1)[0]
             help_x = (width - help_size[0]) // 2
+            text_y = height // 2
             cv2.putText(frame, help_text, (help_x, text_y + 50), 
                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
             return frame
@@ -488,7 +424,6 @@ class ImprovedSeedDetector:
         
         for level, count in self.saved_counts.items():
             if level == "NO DETECTION":
-                time.sleep(2)
                 continue
             level_colors = {
                 "LOW DETECTION": (0, 0, 255),
@@ -515,7 +450,7 @@ class ImprovedSeedDetector:
         y += 25
         
         # Sort predictions
-        sorted_indices = np.argsort(prediction['all_predictions'])[::-1]
+        sorted_indices = np.argsort(prediction['all_predictions'])[::1]
         
         for i, idx in enumerate(sorted_indices[:5]):
             class_name = self.class_names[idx]
@@ -544,19 +479,25 @@ class ImprovedSeedDetector:
         y += 18
         cv2.putText(frame, "R - Reset Detection", (x, y), 
                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
-    
+
     def run_detection(self):
         """Main detection loop"""
-        cap = cv2.VideoCapture(1)
+        # Initialize camera with Raspberry Pi compatibility
+        camera_handler = CameraHandler()
         
-        # Set camera properties
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-        cap.set(cv2.CAP_PROP_FPS, 60)
-        
-        if not cap.isOpened():
-            print("Error: Could not open camera")
+        if not camera_handler.initialize_camera(preferred_camera=1):
+            print("Error: Could not initialize any camera")
+            print("Please check:")
+            print("1. Camera is properly connected")
+            print("2. Camera permissions are set correctly")
+            print("3. No other application is using the camera")
             return
+        
+        # Display camera information
+        camera_info = camera_handler.get_camera_info()
+        print(f"Camera Type: {camera_info['type']}")
+        print(f"Raspberry Pi: {camera_info['is_raspberry_pi']}")
+        print(f"Camera Opened: {camera_info['is_opened']}")
         
         print("\nCamera initialized successfully!")
         print("\nDETECTION SYSTEM READY")
@@ -576,65 +517,69 @@ class ImprovedSeedDetector:
         
         frame_count = 0
         
-        while True:
-            ret, raw_frame = cap.read()
-            if not ret:
-                break
+        try:
+            while True:
+                ret, raw_frame = camera_handler.read_frame()
+                if not ret or raw_frame is None:
+                    print("Warning: Could not read frame from camera")
+                    time.sleep(0.1)
+                    continue
 
-            frame = raw_frame.copy()  # display frame
-            
-            frame_count += 1
-            
-            # Process every frame for smooth display
-            contours = self.detect_seeds_in_frame(raw_frame)
-            prediction = self.predict_with_ensemble(raw_frame, contours)
-            
-            # Get detection level
-            level_text, level_color, _ = self.get_detection_level(prediction['confidence'])
-            
-            # Check for stable detection
-            is_stable = self.check_stable_detection(prediction)
-            
-            # Auto-save on stable detection (except NO DETECTION)
-            if is_stable and level_text != "NO DETECTION":
-                saved_file = self.save_detection(frame, prediction, contours, level_text)
-                if saved_file:
-                    print(f"AUTO-SAVED [{level_text}]: {saved_file}")
-                    print(f"  Seed: {prediction['class']}")
-                    print(f"  Confidence: {prediction['confidence_percent']:.1f}%")
-                    print(f"  Total saved: {sum(self.saved_counts.values())}")
-                    print("-" * 50)
-            
-            # Draw overlay
-            frame = self.draw_detection_overlay(frame, prediction, contours, is_stable)
-            if frame is None or frame.size == 0:
-                continue
-            
-            # Show frame
-            cv2.imshow('Seed Detection System - Detection Levels', frame)
-            
-            # Handle keys
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q') or key == ord('Q'):
-                break
-            elif key == ord('s') or key == ord('S'):
-                # Manual save
-                if level_text != "NO DETECTION":
-                    saved_file = self.save_detection(raw_frame, prediction, contours, level_text)
+                frame = raw_frame.copy()  # display frame
+                
+                frame_count += 1
+                
+                # Process every frame for smooth display
+                contours = self.detect_seeds_in_frame(raw_frame)
+                prediction = self.predict_with_ensemble(raw_frame, contours)
+                
+                # Get detection level
+                level_text, level_color, _ = self.get_detection_level(prediction['confidence'])
+                
+                # Check for stable detection
+                is_stable = self.check_stable_detection(prediction)
+                
+                # Auto-save on stable detection (except NO DETECTION)
+                if is_stable and level_text != "NO DETECTION":
+                    saved_file = self.save_detection(frame, prediction, contours, level_text)
                     if saved_file:
-                        print(f"MANUAL SAVE [{level_text}]: {saved_file}")
-            elif key == ord('r') or key == ord('R'):
-                # Reset tracking
-                self.stable_detection_count = 0
-                self.current_stable_class = None
-                self.current_stable_level = None
-                self.last_saved_class = None
-                self.last_saved_level = None
-                print("Detection tracking reset")
+                        print(f"AUTO-SAVED [{level_text}]: {saved_file}")
+                        print(f"  Seed: {prediction['class']}")
+                        print(f"  Confidence: {prediction['confidence_percent']:.1f}%")
+                        print(f"  Total saved: {sum(self.saved_counts.values())}")
+                        print("-" * 50)
+                
+                # Draw overlay
+                frame = self.draw_detection_overlay(frame, prediction, contours, is_stable)
+                if frame is None or frame.size == 0:
+                    continue
+                
+                # Show frame
+                cv2.imshow('Seed Detection System - Detection Levels', frame)
+                
+                # Handle keys
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord('q') or key == ord('Q'):
+                    break
+                elif key == ord('s') or key == ord('S'):
+                    # Manual save
+                    if level_text != "NO DETECTION":
+                        saved_file = self.save_detection(raw_frame, prediction, contours, level_text)
+                        if saved_file:
+                            print(f"MANUAL SAVE [{level_text}]: {saved_file}")
+                elif key == ord('r') or key == ord('R'):
+                    # Reset tracking
+                    self.stable_detection_count = 0
+                    self.current_stable_class = None
+                    self.current_stable_level = None
+                    self.last_saved_class = None
+                    self.last_saved_level = None
+                    print("Detection tracking reset")
         
-        # Cleanup
-        cap.release()
-        cv2.destroyAllWindows()
+        finally:
+            # Cleanup
+            camera_handler.release()
+            cv2.destroyAllWindows()
         
         print("\n" + "=" * 50)
         print("DETECTION SESSION COMPLETE")
